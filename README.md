@@ -14,6 +14,7 @@ portrait as one continuous stroke.
 ```bash
 pip install -r requirements.txt
 python epicycles.py examples/astronaut.jpg -o face.gif
+python epicycles.py selfie.jpg -o selfie.gif --portrait   # busy background
 ```
 
 Takes a couple of seconds on a laptop CPU and needs no GPU.
@@ -29,6 +30,11 @@ photo ─► face crop ─► bilateral filter + Canny ─► contours ─► on
 2. **Edges.** A bilateral filter smooths skin texture while keeping strong edges, then Canny finds them.
    Instead of fixed thresholds, a binary search picks the threshold that keeps a target fraction of
    pixels as edges (`--detail`, 5% by default), so different photos and lighting work without tuning.
+
+   **Portrait mode** (`--portrait`) is for selfies and photos with a busy background. It first boosts
+   local contrast with CLAHE, so soft features such as eyes, nose and mouth survive. It then keeps only
+   edges inside a head-shaped mask: an ellipse around the detected face, narrowed to the neck below the
+   chin. The edge density is measured inside the mask, and `--detail` defaults to 8%.
 3. **One continuous path.** Edge contours are chained with a greedy nearest-neighbor tour, starting
    from the longest (usually the face outline). Each contour is entered at its point nearest the pen.
    The jumps between contours are flagged *pen-up*: the circles still travel them, but they are not drawn.
@@ -49,7 +55,8 @@ photo ─► face crop ─► bilateral filter + Canny ─► contours ─► on
 | `-o, --output` | `epicycles.gif` | Output GIF path |
 | `--size` | 480 | Longer side of the face crop, in pixels |
 | `--no-crop` | off | Use the whole image instead of the detected face |
-| `--detail` | 0.05 | Fraction of pixels kept as edges (more = more detail, longer drawing) |
+| `--portrait` | off | Mask out the background around the head and boost facial contrast |
+| `--detail` | 0.05 (0.08 with `--portrait`) | Fraction of pixels kept as edges (more = more detail, longer drawing) |
 | `--low`, `--high` | automatic | Fixed Canny thresholds, overriding `--detail` |
 | `--min-length` | 20 | Drop edge contours shorter than this, in pixels (removes speckle) |
 | `--samples` | 6000 | Points along the path |
@@ -61,6 +68,7 @@ photo ─► face crop ─► bilateral filter + Canny ─► contours ─► on
 
 ## Tips
 
+- **Busy background** (room, crowd, foliage)? Add `--portrait`.
 - **Too busy?** Lower `--detail` (e.g. `0.03`) or raise `--min-length`.
 - **Too sparse?** Raise `--detail` (e.g. `0.08`), and raise `--samples` and `--terms` to keep up.
 - **Dreamy, abstract look:** try `--terms 100`.
@@ -77,6 +85,10 @@ edges = ep.detect_edges(gray, detail=0.05)
 path  = ep.resample(ep.edges_to_path(edges), 6000)
 epi   = ep.fourier(path.points, terms=800)
 ep.save_gif(ep.render(epi, path.pen, gray.shape[::-1]), "me.gif")
+
+# Portrait mode: face box -> head mask, plus CLAHE contrast boost
+gray, box = ep.load_face("me.jpg", return_box=True)
+edges = ep.detect_edges(gray, detail=0.08, mask=ep.portrait_mask(gray.shape, box), enhance=True)
 ```
 
 ## Credits

@@ -6,6 +6,7 @@ Turns a photo of a face into an animated GIF in which a chain of rotating circle
 Pipeline
 --------
 1. Find the largest face (OpenCV Haar cascade) and crop to it with a margin for hair and chin.
+   With --portrait, also mask everything outside a head-shaped region and boost contrast.
 2. Smooth with an edge-preserving bilateral filter, then detect edges with Canny.
 3. Trace the edges into contours and chain them into a single path with a greedy
    nearest-neighbor tour. The "pen-up" jumps between contours are kept in the path
@@ -20,6 +21,7 @@ Usage
 -----
     python epicycles.py face.jpg -o face.gif
     python epicycles.py face.jpg -o face.gif --terms 600 --frames 300 --size 512
+    python epicycles.py selfie.jpg -o selfie.gif --portrait     # busy background
 """
 from __future__ import annotations
 
@@ -38,50 +40,89 @@ TIP = (255, 255, 255)
 
 
 # --------------------------------------------------------------------------- 1. face
-def load_face(path: str, crop: bool = True, size: int = 480) -> np.ndarray:
+Box = tuple  # (x, y, w, h) face box in pixels
+
+
+def find_face(gray: np.ndarray) -> Box | None:
+    """Largest frontal face found by OpenCV's Haar cascade, or None."""
+    cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+    faces = cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(60, 60))
+    return tuple(int(v) for v in max(faces, key=lambda f: f[2] * f[3])) if len(faces) else None
+
+
+def load_face(path: str, crop: bool = True, size: int = 480, return_box: bool = False):
     """Load an image as grayscale, crop to the largest detected face, resize so the
-    longer side is `size` pixels."""
+    longer side is `size` pixels.
+
+    With `return_box=True`, also returns the face box in the output image's pixels
+    (None if no face was found), which `portrait_mask` uses.
+    """
     img = cv2.imread(path)
     if img is None:
         raise FileNotFoundError(path)
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
 
-    if crop:
-        cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
-        faces = cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(60, 60))
-        if len(faces):
-            x, y, w, h = max(faces, key=lambda f: f[2] * f[3])
-            # Haar boxes are tight around eyes-to-mouth: widen for ears, raise for hair, lower for chin.
-            x0, x1 = int(x - 0.30 * w), int(x + 1.30 * w)
-            y0, y1 = int(y - 0.45 * h), int(y + 1.30 * h)
-            H, W = gray.shape
-            gray = gray[max(0, y0):min(H, y1), max(0, x0):min(W, x1)]
-        else:
-            print("No face found; using the whole image.")
+    box = find_face(gray)
+    if box is None:
+        print("No face found; using the whole image.")
+    elif crop:
+        x, y, w, h = box
+        H, W = gray.shape
+        # Haar boxes are tight around eyes-to-mouth: widen for ears, raise for hair, lower for chin.
+        x0, y0 = max(0, int(x - 0.30 * w)), max(0, int(y - 0.45 * h))
+        x1, y1 = min(W, int(x + 1.30 * w)), min(H, int(y + 1.30 * h))
+        gray = gray[y0:y1, x0:x1]
+        box = (x - x0, y - y0, w, h)
 
     scale = size / max(gray.shape)
-    return cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    gray = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    if not return_box:
+        return gray
+    return gray, (None if box is None else tuple(v * scale for v in box))
+
+
+def portrait_mask(shape: tuple, box: Box) -> np.ndarray:
+    """Head-shaped region around a face box: an ellipse covering hair, ears and chin,
+    narrowed to the neck below the chin. Used to drop busy backgrounds."""
+    x, y, w, h = box
+    mask = np.zeros(shape[:2], np.uint8)
+    cv2.ellipse(mask, (int(x + w / 2), int(y + 0.40 * h)), (int(0.60 * w), int(0.86 * h)), 0, 0, 360, 1, -1)
+    neck_y = int(y + 0.98 * h)
+    mask[neck_y:, : max(0, int(x + 0.18 * w))] = 0
+    mask[neck_y:, int(x + 0.82 * w):] = 0
+    return mask.astype(bool)
 
 
 # --------------------------------------------------------------------------- 2. edges
 def detect_edges(gray: np.ndarray, low: float | None = None, high: float | None = None,
-                 detail: float = 0.05) -> np.ndarray:
+                 detail: float = 0.05, mask: np.ndarray | None = None,
+                 enhance: bool = False) -> np.ndarray:
     """Bilateral-filtered Canny.
 
     Without explicit thresholds, searches for the high threshold (with low = 0.4 × high)
-    that marks about `detail` of all pixels as edges. Fixed thresholds break across photos
+    that marks about `detail` of the pixels as edges. Fixed thresholds break across photos
     with different lighting and contrast; a target edge density does not.
-    """
-    smooth = cv2.bilateralFilter(gray, d=9, sigmaColor=50, sigmaSpace=7)
-    if low is not None and high is not None:
-        return cv2.Canny(smooth, low, high, L2gradient=True)
 
-    lo_t, hi_t = 5.0, 400.0
-    for _ in range(18):                      # binary search: higher threshold, fewer edges
-        mid = (lo_t + hi_t) / 2
-        density = (cv2.Canny(smooth, 0.4 * mid, mid, L2gradient=True) > 0).mean()
-        lo_t, hi_t = (mid, hi_t) if density > detail else (lo_t, mid)
-    return cv2.Canny(smooth, 0.4 * hi_t, hi_t, L2gradient=True)
+    mask:    keep only edges inside this boolean region; the density is measured inside it.
+    enhance: boost local contrast (CLAHE) first, which brings out low-contrast features
+             such as glasses, nose and lips.
+    """
+    if enhance:
+        gray = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8)).apply(gray)
+    smooth = cv2.bilateralFilter(gray, d=9, sigmaColor=50, sigmaSpace=7)
+    region = np.ones(gray.shape, bool) if mask is None else mask
+
+    if low is None or high is None:
+        lo_t, hi_t = 5.0, 400.0
+        for _ in range(18):                  # binary search: higher threshold, fewer edges
+            mid = (lo_t + hi_t) / 2
+            density = (cv2.Canny(smooth, 0.4 * mid, mid, L2gradient=True)[region] > 0).mean()
+            lo_t, hi_t = (mid, hi_t) if density > detail else (lo_t, mid)
+        low, high = 0.4 * hi_t, hi_t
+
+    edges = cv2.Canny(smooth, low, high, L2gradient=True)
+    edges[~region] = 0
+    return edges
 
 
 # --------------------------------------------------------------------------- 3. path
@@ -227,8 +268,11 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--no-crop", action="store_true", help="use the whole image instead of the detected face")
     ap.add_argument("--low", type=float, help="Canny low threshold (default: automatic)")
     ap.add_argument("--high", type=float, help="Canny high threshold (default: automatic)")
-    ap.add_argument("--detail", type=float, default=0.05,
-                    help="fraction of pixels kept as edges when thresholds are automatic (default 0.05)")
+    ap.add_argument("--portrait", action="store_true",
+                    help="keep only the head (drops busy backgrounds) and boost facial contrast")
+    ap.add_argument("--detail", type=float,
+                    help="fraction of pixels kept as edges when thresholds are automatic "
+                         "(default 0.05, or 0.08 inside the head with --portrait)")
     ap.add_argument("--min-length", type=int, default=20, help="drop edge contours shorter than this, px")
     ap.add_argument("--samples", type=int, default=6000, help="points along the path (default 6000)")
     ap.add_argument("--terms", type=int, default=800, help="number of epicycles (default 800)")
@@ -238,8 +282,15 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--edges-out", help="also save the edge map as a PNG")
     args = ap.parse_args(argv)
 
-    gray = load_face(args.image, crop=not args.no_crop, size=args.size)
-    edges = detect_edges(gray, args.low, args.high, args.detail)
+    gray, box = load_face(args.image, crop=not args.no_crop, size=args.size, return_box=True)
+    mask = None
+    if args.portrait:
+        if box is None:
+            print("Portrait mode needs a detectable face; continuing without the head mask.")
+        else:
+            mask = portrait_mask(gray.shape, box)
+    detail = args.detail if args.detail is not None else (0.08 if args.portrait else 0.05)
+    edges = detect_edges(gray, args.low, args.high, detail, mask=mask, enhance=args.portrait)
     if args.edges_out:
         cv2.imwrite(args.edges_out, edges)
 
