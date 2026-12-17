@@ -15,13 +15,15 @@ Pipeline
    z(t) = x(t) + i·y(t).
 5. Take the discrete Fourier transform. Each coefficient c_k is a circle of radius |c_k|
    spinning at k turns per cycle; chained tip to tail, they trace z(t).
-6. Render the circles and the growing trace frame by frame and save a GIF.
+6. Render the circles and the growing trace frame by frame, then crossfade from the finished
+   drawing into the original color photo, and save a GIF.
 
 Usage
 -----
     python epicycles.py face.jpg -o face.gif
     python epicycles.py face.jpg -o face.gif --terms 600 --frames 300 --size 512
     python epicycles.py selfie.jpg -o selfie.gif --portrait     # busy background
+    python epicycles.py face.jpg -o face.gif --no-fade          # end on the line drawing
 """
 from __future__ import annotations
 
@@ -50,9 +52,10 @@ def find_face(gray: np.ndarray) -> Box | None:
     return tuple(int(v) for v in max(faces, key=lambda f: f[2] * f[3])) if len(faces) else None
 
 
-def load_face(path: str, crop: bool = True, size: int = 480, return_box: bool = False):
-    """Load an image as grayscale, crop to the largest detected face, resize so the
-    longer side is `size` pixels.
+def load_face(path: str, crop: bool = True, size: int = 480, return_box: bool = False,
+              color: bool = False):
+    """Load an image, crop to the largest detected face, resize so the longer side is
+    `size` pixels. Returns grayscale; with `color=True`, returns (gray, BGR color crop).
 
     With `return_box=True`, also returns the face box in the output image's pixels
     (None if no face was found), which `portrait_mask` uses.
@@ -71,14 +74,15 @@ def load_face(path: str, crop: bool = True, size: int = 480, return_box: bool = 
         # Haar boxes are tight around eyes-to-mouth: widen for ears, raise for hair, lower for chin.
         x0, y0 = max(0, int(x - 0.30 * w)), max(0, int(y - 0.45 * h))
         x1, y1 = min(W, int(x + 1.30 * w)), min(H, int(y + 1.30 * h))
-        gray = gray[y0:y1, x0:x1]
+        gray, img = gray[y0:y1, x0:x1], img[y0:y1, x0:x1]
         box = (x - x0, y - y0, w, h)
 
     scale = size / max(gray.shape)
     gray = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    out = (gray, cv2.resize(img, gray.shape[::-1], interpolation=cv2.INTER_AREA)) if color else gray
     if not return_box:
-        return gray
-    return gray, (None if box is None else tuple(v * scale for v in box))
+        return out
+    return out, (None if box is None else tuple(v * scale for v in box))
 
 
 def portrait_mask(shape: tuple, box: Box) -> np.ndarray:
@@ -210,8 +214,13 @@ def fourier(points: np.ndarray, terms: int) -> Epicycles:
 
 # --------------------------------------------------------------------------- 6. render
 def render(epi: Epicycles, pen: np.ndarray, size: tuple[int, int], frames: int = 240,
-           hold: int = 30, max_circles: int = 120, ss: int = 2) -> list[Image.Image]:
-    """Draw the animation. Renders at `ss`× resolution and downsamples for smooth lines."""
+           hold: int = 30, max_circles: int = 120, ss: int = 2,
+           photo: np.ndarray | None = None, fade: int = 45) -> list[Image.Image]:
+    """Draw the animation. Renders at `ss`× resolution and downsamples for smooth lines.
+
+    With `photo` (a BGR image of the output `size`), the finished drawing then crossfades
+    into the photo over `fade` frames, holds, and fades out to the background for a clean loop.
+    """
     w, h = size
     n = len(pen)
     sample_t = np.arange(n) / n
@@ -250,13 +259,54 @@ def render(epi: Epicycles, pen: np.ndarray, size: tuple[int, int], frames: int =
         images.append(Image.fromarray(cv2.cvtColor(small, cv2.COLOR_BGR2RGB)))
 
     images.extend([images[-1]] * hold)   # pause on the finished drawing
+    if photo is not None:
+        images += crossfade(images[-1], photo, fade, hold * 2)
     return images
 
 
-def save_gif(images: list[Image.Image], path: str, fps: int = 30) -> None:
-    pal = images[-1].convert("P", palette=Image.ADAPTIVE, colors=64)
+def crossfade(drawing: Image.Image, photo: np.ndarray, fade: int = 45, hold: int = 60) -> list[Image.Image]:
+    """Frames that dissolve the finished drawing into the color photo, hold on it, then
+    fade to the background so the GIF loops back to the empty canvas smoothly."""
+    a = np.asarray(drawing, np.float32)
+    b = cv2.cvtColor(photo, cv2.COLOR_BGR2RGB).astype(np.float32)
+    bg = np.array(BG[::-1], np.float32)
+    ease = lambda u: u * u * (3 - 2 * u)           # smoothstep: gentle start and finish
+    out = [a + (b - a) * ease(i / fade) for i in range(1, fade + 1)]
+    out += [b] * hold
+    out += [b + (bg - b) * ease(i / (fade // 3)) for i in range(1, fade // 3 + 1)]
+    return [Image.fromarray(np.clip(f, 0, 255).astype(np.uint8)) for f in out]
+
+
+def place_photo(img: np.ndarray, size: tuple[int, int], pad: int) -> np.ndarray:
+    """Put a BGR image on a background canvas of `size`, offset by the drawing's margin."""
+    canvas = np.full((size[1], size[0], 3), BG, np.uint8)
+    h, w = img.shape[:2]
+    canvas[pad:pad + h, pad:pad + w] = img
+    return canvas
+
+
+def save_gif(images: list[Image.Image], path: str, fps: int = 30, photo_from: int | None = None) -> None:
+    """Save frames as a looping GIF.
+
+    Frames from index `photo_from` on contain the photo. The shared palette then also covers
+    the photo's colors, and those frames are kept at half the frame rate (each shown twice as
+    long, so timing is unchanged): smooth color frames cost far more bytes than line art.
+    """
+    ms = 1000 / fps
+    if photo_from is None:
+        pal = images[-1].convert("P", palette=Image.ADAPTIVE, colors=64)
+        durations = [ms] * len(images)
+    else:
+        line_art, photo = images[photo_from - 1], images[photo_from + (len(images) - photo_from) // 2]
+        sheet = Image.new("RGB", (line_art.width * 2, line_art.height))
+        sheet.paste(line_art, (0, 0))
+        sheet.paste(photo, (line_art.width, 0))
+        pal = sheet.quantize(colors=256, method=Image.Quantize.MEDIANCUT)
+        images = images[:photo_from] + images[photo_from::2]
+        durations = [ms] * photo_from + [2 * ms] * (len(images) - photo_from)
     frames = [im.quantize(palette=pal, dither=Image.Dither.NONE) for im in images]
-    frames[0].save(path, save_all=True, append_images=frames[1:], duration=int(1000 / fps), loop=0, optimize=True)
+    frames[0].save(path, save_all=True, append_images=frames[1:], duration=[round(d) for d in durations],
+                   loop=0, optimize=True)
 
 
 # --------------------------------------------------------------------------- CLI
@@ -279,10 +329,11 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--frames", type=int, default=240, help="drawing frames (default 240)")
     ap.add_argument("--fps", type=int, default=30, help="GIF frame rate (default 30)")
     ap.add_argument("--circles", type=int, default=120, help="largest circles drawn on screen (default 120)")
+    ap.add_argument("--no-fade", action="store_true", help="end on the drawing; skip the fade into the photo")
     ap.add_argument("--edges-out", help="also save the edge map as a PNG")
     args = ap.parse_args(argv)
 
-    gray, box = load_face(args.image, crop=not args.no_crop, size=args.size, return_box=True)
+    (gray, img), box = load_face(args.image, crop=not args.no_crop, size=args.size, return_box=True, color=True)
     mask = None
     if args.portrait:
         if box is None:
@@ -300,8 +351,10 @@ def main(argv: list[str] | None = None) -> None:
     epi.coef[0] += pad + 1j * pad                  # shift the drawing inside a margin
     size = (gray.shape[1] + 2 * pad, gray.shape[0] + 2 * pad)
 
-    images = render(epi, path.pen, size, frames=args.frames, max_circles=args.circles)
-    save_gif(images, args.output, args.fps)
+    photo = None if args.no_fade else place_photo(img, size, pad)
+    images = render(epi, path.pen, size, frames=args.frames, max_circles=args.circles, photo=photo)
+    hold = 30
+    save_gif(images, args.output, args.fps, photo_from=None if photo is None else args.frames + 1 + hold)
     print(f"Saved {args.output}: {len(images)} frames, {args.terms} epicycles, "
           f"{int(path.pen.sum())}/{len(path.pen)} samples drawn")
 
